@@ -21,7 +21,7 @@ dependencies = [
 dev = [
     "pytest>=6.0.0",
     "ruff>=0.17.1",
-    "ty>=0.0.90",
+    "ty>=1.0.0",
 ]
 wandb = [
     "wandb>=0.20.1",
