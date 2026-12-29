@@ -11,6 +11,7 @@ dependencies = [
     "einops>=0.8.1",
     "flax>=0.12.6",
     "huggingface-hub>=2.7.0",
+    "jax<0.12.2",
     "jaxtyping>=0.3.2",
     "ml-collections>=1.1.0",
     "orbax-checkpoint>=0.12.7",

@@ -6,12 +6,14 @@ on:
     paths:
       - "**.py"
       - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/python.yml"
   pull_request:
     branches: [main]
     paths:
       - "**.py"
       - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/python.yml"
   release:
     types: [created]
@@ -36,7 +38,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --all-groups
+        run: uv sync --locked --all-groups
 
       - name: Ruff
         run: |
