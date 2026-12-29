@@ -49,6 +49,21 @@ Pretrained `transformers`-format checkpoints load strictly with
 `Mamba.from_pretrained`, e.g. `state-spaces/mamba-130m-hf` (Mamba-1) or
 `AntonV/mamba2-130m-hf` (Mamba-2).
 
+Generate with `Mamba.generate`. It works on token ids, so bring the checkpoint's tokenizer (or `input_pipeline.decode_chars` for a TinyStories model). The state has a fixed size, so each new token costs the same however long the sequence gets
+
+```python
+import jax
+import jax.numpy as jnp
+
+from model import Mamba
+
+model = Mamba.from_pretrained("state-spaces/mamba-130m-hf")
+prompt = jnp.array([[510, 5347, 273, 6181, 310]])  # "The capital of France is"
+new_tokens = model.generate(
+    prompt, max_new_tokens=50, key=jax.random.key(0), temperature=0.8, top_k=40, eos_id=0
+)
+```
+
 Training is data parallel over every local device (e.g. the 8 chips of a TPU v5e-8):
 params are replicated and each batch is split across devices. On accelerators, run the
 matmuls in bfloat16 (params, the residual stream, the scan and the loss stay float32), and

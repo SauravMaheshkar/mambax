@@ -1,6 +1,8 @@
 import dataclasses
+import functools
 import json
 import math
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -9,7 +11,7 @@ from flax import nnx
 from flax.typing import PathParts
 from huggingface_hub import hf_hub_download
 from jax.typing import DTypeLike
-from jaxtyping import Array, Float, Int
+from jaxtyping import Array, Bool, Float, Int
 from safetensors import safe_open
 
 from configs.default import Block, Config
@@ -60,6 +62,30 @@ def _scan_combine(
     return a_left * a_right, a_right * b_left + b_right
 
 
+class MixerState(NamedTuple):
+    """All a mixer remembers of the tokens before the ones it is given.
+
+    Its size doesn't depend on how many tokens that was, so extending a sequence by
+    one token costs the same at any length. Zeros stand for "no tokens yet".
+    """
+
+    # The last conv_dim - 1 inputs of the causal convolution.
+    conv: Float[Array, "batch context channels"]
+    # h after the last token: (batch, hidden, state) for Mamba-1 and
+    # (batch, heads, head_dim, state) for Mamba-2.
+    ssm: Float[Array, "batch ..."]
+
+
+def _causal_conv(
+    conv: nnx.Conv,
+    x: Float[Array, "batch seq channels"],
+    context: Float[Array, "batch context channels"],
+) -> tuple[Float[Array, "batch seq channels"], Float[Array, "batch context channels"]]:
+    """Convolves x preceded by its context, and returns the context for what follows."""
+    x = jnp.concatenate([context.astype(x.dtype), x], axis=1)
+    return conv(x), x[:, x.shape[1] - context.shape[1] :]
+
+
 class MambaBlock(nnx.Module):
     """Mamba block."""
 
@@ -87,6 +113,7 @@ class MambaBlock(nnx.Module):
         self.use_bias = use_bias
         self.conv_bias = conv_bias
         self.scan_chunk_size = scan_chunk_size
+        self.dtype = dtype
 
         self.in_proj = nnx.Linear(
             in_features=model_dim,
@@ -96,14 +123,15 @@ class MambaBlock(nnx.Module):
             rngs=rngs,
         )
 
-        # Depthwise and causal: each channel only sees its own past conv_dim - 1 steps.
+        # Depthwise, and causal because `_causal_conv` prepends the past conv_dim - 1
+        # steps instead of padding here.
         self.conv1d = nnx.Conv(
             in_features=hidden_dim,
             out_features=hidden_dim,
             use_bias=conv_bias,
             kernel_size=conv_dim,
             feature_group_count=hidden_dim,
-            padding=((conv_dim - 1, 0),),
+            padding="VALID",
             dtype=dtype,
             rngs=rngs,
         )
@@ -143,21 +171,30 @@ class MambaBlock(nnx.Module):
             rngs=rngs,
         )
 
+    def init_state(self, batch_size: int) -> MixerState:
+        return MixerState(
+            conv=jnp.zeros((batch_size, self.conv_dim - 1, self.hidden_dim), self.dtype),
+            ssm=jnp.zeros((batch_size, self.hidden_dim, self.state_dim), jnp.float32),
+        )
+
     @jax.named_scope("mamba_block")
     def __call__(
-        self, x: Float[Array, "batch seq model_dim"]
-    ) -> Float[Array, "batch seq model_dim"]:
+        self, x: Float[Array, "batch seq model_dim"], state: MixerState
+    ) -> tuple[Float[Array, "batch seq model_dim"], MixerState]:
         x, res = jnp.split(self.in_proj(x), [self.hidden_dim], axis=-1)
 
-        x = nnx.silu(self.conv1d(x))
-
-        y = self.ssm(x)
+        x, context = _causal_conv(self.conv1d, x, state.conv)
+        y, h = self.ssm(nnx.silu(x), state.ssm)
         y = y * nnx.silu(res)
-        return self.out_proj(y)
+        return self.out_proj(y), MixerState(conv=context, ssm=h)
 
     def ssm(
-        self, x: Float[Array, "batch seq hidden_dim"]
-    ) -> Float[Array, "batch seq hidden_dim"]:
+        self,
+        x: Float[Array, "batch seq hidden_dim"],
+        h: Float[Array, "batch hidden_dim state_dim"],
+    ) -> tuple[
+        Float[Array, "batch seq hidden_dim"], Float[Array, "batch hidden_dim state_dim"]
+    ]:
         A = -jnp.exp(self.A_log[...])
 
         (delta, B, C) = jnp.split(
@@ -167,16 +204,17 @@ class MambaBlock(nnx.Module):
 
         # The recurrence accumulates over the whole sequence, so it runs in float32.
         f32 = jnp.float32
-        y = self.selective_scan(
+        y, h = self.selective_scan(
             x.astype(f32),
             delta,
             A,
             B.astype(f32),
             C.astype(f32),
             self.D[...],
+            h,
             chunk_size=self.scan_chunk_size,
         )
-        return y.astype(x.dtype)
+        return y.astype(x.dtype), h
 
     @staticmethod
     def selective_scan(
@@ -186,9 +224,12 @@ class MambaBlock(nnx.Module):
         B: Float[Array, "batch seq state_dim"],
         C: Float[Array, "batch seq state_dim"],
         D: Float[Array, " hidden_dim"],
+        h0: Float[Array, "batch hidden_dim state_dim"],
         chunk_size: int,
-    ) -> Float[Array, "batch seq hidden_dim"]:
-        """Runs the discretized SSM over the sequence.
+    ) -> tuple[
+        Float[Array, "batch seq hidden_dim"], Float[Array, "batch hidden_dim state_dim"]
+    ]:
+        """Runs the discretized SSM over the sequence from h0, returns y and the last h.
 
         h_t = exp(Δ_t A) h_{t-1} + Δ_t B_t u_t
         y_t = C_t h_t + D u_t
@@ -203,12 +244,13 @@ class MambaBlock(nnx.Module):
                  chunk 0           chunk 1           chunk 2
               [t_0 .. t_c-1]    [t_c .. t_2c-1]   [t_2c .. ]
                     | scan            | scan            | scan
-            h=0 ----+------> h_c -----+------> h_2c ----+------> ...
+            h0 -----+------> h_c -----+------> h_2c ----+------> ...
                              (saved)           (saved)
         """
-        batch, seq_len, _ = u.shape
+        seq_len = u.shape[1]
+        chunk_size = min(chunk_size, seq_len)
         # Padded steps come last and their outputs are sliced off, so they can't
-        # leak into real positions.
+        # leak into real positions. Their Δ = 0 also leaves the final h untouched.
         pad = ((0, 0), (0, -seq_len % chunk_size), (0, 0))
         chunks = tuple(
             rearrange(jnp.pad(t, pad), "b (c l) x -> c b l x", l=chunk_size)
@@ -227,10 +269,9 @@ class MambaBlock(nnx.Module):
             h_chunk = decay * h[:, None] + h_local
             return h_chunk[:, -1], einsum(h_chunk, C_c, "b l d n, b l n -> b l d")
 
-        h0 = jnp.zeros((batch, *A.shape), u.dtype)
-        _, y = jax.lax.scan(scan_chunk, h0, chunks)
+        h, y = jax.lax.scan(scan_chunk, h0, chunks)
         y = rearrange(y, "c b l d -> b (c l) d")[:, :seq_len]
-        return y + u * D
+        return y + u * D, h
 
 
 def _segment_sums(a: Float[Array, "... chunk"]) -> Float[Array, "... chunk chunk"]:
@@ -314,8 +355,10 @@ class Mamba2Block(nnx.Module):
         self.num_heads = num_heads
         self.num_groups = num_groups
         self.scan_chunk_size = scan_chunk_size
+        self.dtype = dtype
 
         conv_channels = hidden_dim + 2 * num_groups * state_dim
+        self.conv_channels = conv_channels
         self.in_proj = nnx.Linear(
             in_features=model_dim,
             out_features=hidden_dim + conv_channels + num_heads,
@@ -329,7 +372,7 @@ class Mamba2Block(nnx.Module):
             use_bias=conv_bias,
             kernel_size=conv_dim,
             feature_group_count=conv_channels,
-            padding=((conv_dim - 1, 0),),
+            padding="VALID",
             dtype=dtype,
             rngs=rngs,
         )
@@ -350,17 +393,27 @@ class Mamba2Block(nnx.Module):
             rngs=rngs,
         )
 
+    def init_state(self, batch_size: int) -> MixerState:
+        ssm_shape = (batch_size, self.num_heads, self.head_dim, self.state_dim)
+        return MixerState(
+            conv=jnp.zeros(
+                (batch_size, self.conv_dim - 1, self.conv_channels), self.dtype
+            ),
+            ssm=jnp.zeros(ssm_shape, jnp.float32),
+        )
+
     @jax.named_scope("mamba2_block")
     def __call__(
-        self, u: Float[Array, "batch seq model_dim"]
-    ) -> Float[Array, "batch seq model_dim"]:
-        conv_channels = self.hidden_dim + 2 * self.num_groups * self.state_dim
+        self, u: Float[Array, "batch seq model_dim"], state: MixerState
+    ) -> tuple[Float[Array, "batch seq model_dim"], MixerState]:
         z, xBC, dt = jnp.split(
-            self.in_proj(u), [self.hidden_dim, self.hidden_dim + conv_channels], axis=-1
+            self.in_proj(u),
+            [self.hidden_dim, self.hidden_dim + self.conv_channels],
+            axis=-1,
         )
-        xBC = nnx.silu(self.conv1d(xBC))
+        xBC, context = _causal_conv(self.conv1d, xBC, state.conv)
         x, B, C = jnp.split(
-            xBC,
+            nnx.silu(xBC),
             [self.hidden_dim, self.hidden_dim + self.num_groups * self.state_dim],
             axis=-1,
         )
@@ -375,11 +428,11 @@ class Mamba2Block(nnx.Module):
         dt = nnx.softplus(dt.astype(f32) + self.dt_bias[...])
         A = -jnp.exp(self.A_log[...])
 
-        y = self.ssd(x, dt, A, B, C, chunk_size=self.scan_chunk_size)
+        y, h = self.ssd(x, dt, A, B, C, state.ssm, chunk_size=self.scan_chunk_size)
         y = y + x * self.D[...][:, None]
         # The norm takes float32 y and returns the compute dtype for out_proj.
         y = rearrange(y, "b l h p -> b l (h p)")
-        return self.out_proj(self.norm(y, z))
+        return self.out_proj(self.norm(y, z)), MixerState(conv=context, ssm=h)
 
     @staticmethod
     def ssd(
@@ -388,9 +441,15 @@ class Mamba2Block(nnx.Module):
         A: Float[Array, " heads"],
         B: Float[Array, "batch seq groups state_dim"],
         C: Float[Array, "batch seq groups state_dim"],
+        h0: Float[Array, "batch heads head_dim state_dim"],
         chunk_size: int,
-    ) -> Float[Array, "batch seq heads head_dim"]:
+    ) -> tuple[
+        Float[Array, "batch seq heads head_dim"],
+        Float[Array, "batch heads head_dim state_dim"],
+    ]:
         """The state space duality (SSD) form of the per-head scalar-decay SSM.
+
+        Runs from h0 and returns y and the last h.
 
         h_t = exp(Δ_t A) h_{t-1} + Δ_t x_t B_t^T     (h: head_dim x state_dim)
         y_t = h_t C_t
@@ -402,9 +461,10 @@ class Mamba2Block(nnx.Module):
 
                  chunk 0             chunk 1
               [matmuls in c]      [matmuls in c]
-            h=0 ------+-----> h_c -----+-----> h_2c ...
+            h0 -------+-----> h_c -----+-----> h_2c ...
         """
-        batch, seq_len, heads, _ = x.shape
+        seq_len, heads = x.shape[1:3]
+        chunk_size = min(chunk_size, seq_len)
         groups = B.shape[2]
         # Head i reads the B and C of group i // (heads / groups).
         B, C = (jnp.repeat(t, heads // groups, axis=2) for t in (B, C))
@@ -443,9 +503,8 @@ class Mamba2Block(nnx.Module):
             )
             return h, y
 
-        h0 = jnp.zeros((batch, heads, x.shape[-1], B.shape[-1]), x.dtype)
-        _, y = jax.lax.scan(ssd_chunk, h0, chunks)
-        return rearrange(y, "c b l h p -> b (c l) h p")[:, :seq_len]
+        h, y = jax.lax.scan(ssd_chunk, h0, chunks)
+        return rearrange(y, "c b l h p -> b (c l) h p")[:, :seq_len], h
 
 
 class ResidualBlock(nnx.Module):
@@ -467,10 +526,24 @@ class ResidualBlock(nnx.Module):
         )
 
     def __call__(
-        self, x: Float[Array, "batch seq model_dim"]
-    ) -> Float[Array, "batch seq model_dim"]:
+        self, x: Float[Array, "batch seq model_dim"], state: MixerState
+    ) -> tuple[Float[Array, "batch seq model_dim"], MixerState]:
+        y, state = self.mixer(self.norm(x), state)
         # x is the float32 residual stream, so the sum promotes back to float32.
-        return self.mixer(self.norm(x)) + x
+        return y + x, state
+
+
+def _sample(
+    key: Array,
+    logits: Float[Array, "batch vocab_size"],
+    temperature: float,
+    top_k: int | None,
+) -> Int[Array, " batch"]:
+    """Draws a token per row, among its `top_k` likeliest if set."""
+    if top_k is not None:
+        kth_largest = jax.lax.top_k(logits, top_k)[0][:, -1:]
+        logits = jnp.where(logits < kth_largest, -jnp.inf, logits)
+    return jax.random.categorical(key, logits / temperature, axis=-1)
 
 
 class Mamba(nnx.Module):
@@ -586,15 +659,115 @@ class Mamba(nnx.Module):
     def __call__(
         self, x: Int[Array, "batch seq"]
     ) -> Float[Array, "batch seq vocab_size"]:
+        hidden, _ = self._backbone(x, self.init_state(x.shape[0]))
+        return self._logits(hidden)
+
+    def init_state(self, batch_size: int) -> list[MixerState]:
+        """The state before any token, one entry per layer."""
+        return [layer.mixer.init_state(batch_size) for layer in self.layers]
+
+    def advance(
+        self, tokens: Int[Array, "batch seq"], state: list[MixerState]
+    ) -> tuple[Float[Array, "batch vocab_size"], list[MixerState]]:
+        """Extends the sequence behind `state`, returns the next token's logits.
+
+        Takes a whole prompt or a single token alike: feeding a sequence in pieces
+        gives the same logits as feeding it at once.
+        """
+        hidden, state = self._backbone(tokens, state)
+        return self._logits(hidden[:, -1]), state
+
+    def generate(
+        self,
+        prompt: Int[Array, "batch seq"],
+        *,
+        max_new_tokens: int,
+        key: Array | None = None,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        eos_id: int | None = None,
+    ) -> Int[Array, "batch max_new_tokens"]:
+        """Continues each prompt, returning only the new tokens.
+
+        Samples with `key`, among the `top_k` likeliest tokens if set. Temperature 0
+        is greedy and needs no key. A row that produces `eos_id` is filled with it
+        from there on, and generation stops early once every row has.
+
+        Prompts in a batch must have the same length: padding would enter the state
+        like any other token. Compiles once per prompt shape and set of options.
+        """
+        if prompt.shape[1] == 0:
+            raise ValueError("prompt is empty, start it with e.g. an EOS token")
+        if max_new_tokens < 1:
+            raise ValueError(f"max_new_tokens must be at least 1, got {max_new_tokens}")
+        if temperature < 0:
+            raise ValueError(f"temperature must not be negative, got {temperature}")
+        if temperature > 0 and key is None:
+            raise ValueError("sampling needs a key, or temperature=0 for greedy decoding")
+        if top_k is not None and not 1 <= top_k <= self.vocab_size:
+            raise ValueError(f"top_k must be in [1, {self.vocab_size}], got {top_k}")
+        return self._generate(prompt, key, max_new_tokens, temperature, top_k, eos_id)
+
+    @functools.partial(nnx.jit, static_argnums=(3, 4, 5, 6))
+    def _generate(
+        self,
+        prompt: Int[Array, "batch seq"],
+        key: Array | None,
+        max_new_tokens: int,
+        temperature: float,
+        top_k: int | None,
+        eos_id: int | None,
+    ) -> Int[Array, "batch max_new_tokens"]:
+        def next_token(logits: Float[Array, "batch vocab_size"], i: Int[Array, ""] | int):
+            if key is None or temperature == 0:
+                token = jnp.argmax(logits, axis=-1)
+            else:
+                token = _sample(jax.random.fold_in(key, i), logits, temperature, top_k)
+            return token.astype(prompt.dtype)
+
+        def is_eos(token: Int[Array, " batch"]) -> Bool[Array, " batch"]:
+            return jnp.zeros(token.shape, bool) if eos_id is None else token == eos_id
+
+        def unfinished(carry) -> Bool[Array, ""]:
+            i, _, _, done, _ = carry
+            return (i < max_new_tokens) & ~jnp.all(done)
+
+        def extend(carry):
+            i, token, tokens, done, state = carry
+            logits, state = self.advance(token[:, None], state)
+            token = next_token(logits, i)
+            if eos_id is not None:
+                token = jnp.where(done, eos_id, token)
+            return i + 1, token, tokens.at[:, i].set(token), done | is_eos(token), state
+
+        batch = prompt.shape[0]
+        logits, state = self.advance(prompt, self.init_state(batch))
+        token = next_token(logits, 0)
+        # Steps skipped by stopping early keep this fill, which is only ever EOS.
+        fill = 0 if eos_id is None else eos_id
+        tokens = jnp.full((batch, max_new_tokens), fill, prompt.dtype)
+        tokens = tokens.at[:, 0].set(token)
+        carry = (jnp.int32(1), token, tokens, is_eos(token), state)
+        return jax.lax.while_loop(unfinished, extend, carry)[2]
+
+    def _backbone(
+        self, tokens: Int[Array, "batch seq"], state: list[MixerState]
+    ) -> tuple[Float[Array, "batch seq model_dim"], list[MixerState]]:
         # Params are float32 and matmuls run in the compute dtype, while the
         # residual stream, the scan and the logits stay float32 (mixed precision,
         # like Mamba's residual_in_fp32).
-        x = self.embedding(x).astype(jnp.float32)
-        for layer in self.layers:
-            x = layer(x)
+        x = self.embedding(tokens).astype(jnp.float32)
+        new_state = []
+        for layer, layer_state in zip(self.layers, state, strict=True):
+            x, layer_state = layer(x, layer_state)
+            new_state.append(layer_state)
+        return x, new_state
 
+    def _logits(
+        self, hidden: Float[Array, "... model_dim"]
+    ) -> Float[Array, "... vocab_size"]:
         # Output projection is tied to the embedding weights.
-        return self.embedding.attend(self.norm_f(x)).astype(jnp.float32)
+        return self.embedding.attend(self.norm_f(hidden)).astype(jnp.float32)
 
     @property
     def num_params(self) -> int:

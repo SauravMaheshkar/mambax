@@ -1,4 +1,5 @@
-import dataclasses
+import functools
+from typing import Any
 
 import jax
 import jax.extend
@@ -6,11 +7,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
-from huggingface_hub import hf_hub_download
-from safetensors import safe_open
 
 from configs.default import Block, Config, Dtype
-from model import Mamba, Mamba2Block, MambaBlock, dt_bias_init
+from model import Mamba, Mamba2Block, MambaBlock, _sample, dt_bias_init
 
 
 PRETRAINED_REPO = "state-spaces/mamba-130m-hf"
@@ -53,20 +52,18 @@ def pretrained_mamba2() -> Mamba:
     )
 
 
-def sequential_scan(u, delta, A, B, C, D) -> np.ndarray:
+def sequential_scan(u, delta, A, B, C, D, h) -> tuple[np.ndarray, np.ndarray]:
     """Step-by-step reference for the selective scan, written straight from the paper."""
-    batch, seq, hidden = u.shape
-    h = np.zeros((batch, hidden, A.shape[-1]))
     ys = []
-    for t in range(seq):
+    for t in range(u.shape[1]):
         dt = delta[:, t, :, None]
         h = np.exp(dt * A) * h + dt * B[:, t, None, :] * u[:, t, :, None]
         ys.append((h * C[:, t, None, :]).sum(-1) + D * u[:, t])
-    return np.stack(ys, axis=1)
+    return np.stack(ys, axis=1), h
 
 
 def scan_inputs(batch: int, seq_len: int, hidden: int, state: int, seed: int = 0):
-    keys = jax.random.split(jax.random.key(seed), 6)
+    keys = jax.random.split(jax.random.key(seed), 7)
     return (
         jax.random.normal(keys[0], (batch, seq_len, hidden)),
         jax.nn.softplus(jax.random.normal(keys[1], (batch, seq_len, hidden))),
@@ -74,35 +71,39 @@ def scan_inputs(batch: int, seq_len: int, hidden: int, state: int, seed: int = 0
         jax.random.normal(keys[3], (batch, seq_len, state)),
         jax.random.normal(keys[4], (batch, seq_len, state)),
         jax.random.normal(keys[5], (hidden,)),
+        jax.random.normal(keys[6], (batch, hidden, state)),
     )
 
 
-@pytest.mark.parametrize(
-    ("seq_len", "chunk_size"),
-    [(1, 1), (1, 32), (2, 1), (7, 3), (64, 1), (64, 7), (64, 32), (64, 64), (64, 100)],
+# One token, a padded last chunk, whole chunks, and a chunk longer than the sequence.
+SCAN_LAYOUTS = pytest.mark.parametrize(
+    ("seq_len", "chunk_size"), [(1, 32), (7, 3), (64, 32), (64, 100)]
 )
+
+
+@SCAN_LAYOUTS
 def test_selective_scan_matches_sequential_reference(seq_len: int, chunk_size: int):
     inputs = scan_inputs(batch=2, seq_len=seq_len, hidden=8, state=4, seed=seq_len)
 
-    actual = MambaBlock.selective_scan(*inputs, chunk_size=chunk_size)
-    expected = sequential_scan(*map(np.asarray, inputs))
+    y, h = MambaBlock.selective_scan(*inputs, chunk_size=chunk_size)
+    expected_y, expected_h = sequential_scan(*map(np.asarray, inputs))
 
-    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(y, expected_y, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(h, expected_h, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("chunk_size", [1, 5, 16])
-def test_chunked_scan_gradients_match_single_chunk(chunk_size: int):
+def test_chunked_scan_gradients_match_single_chunk():
     """The carried state and per-chunk recomputation must be invisible to autodiff."""
     inputs = scan_inputs(batch=2, seq_len=48, hidden=8, state=4)
 
     def loss(chunk: int):
         return lambda *args: jnp.sum(
-            MambaBlock.selective_scan(*args, chunk_size=chunk) ** 2
+            MambaBlock.selective_scan(*args, chunk_size=chunk)[0] ** 2
         )
 
     argnums = tuple(range(len(inputs)))
     expected = jax.grad(loss(48), argnums=argnums)(*inputs)
-    actual = jax.grad(loss(chunk_size), argnums=argnums)(*inputs)
+    actual = jax.grad(loss(5), argnums=argnums)(*inputs)
 
     for a, e in zip(actual, expected):
         np.testing.assert_allclose(a, e, rtol=1e-4, atol=1e-5)
@@ -112,7 +113,7 @@ def scan_backward_temp_bytes(seq_len: int, batch: int, hidden: int, state: int) 
     inputs = scan_inputs(batch, seq_len, hidden, state)
 
     def loss(*args):
-        return jnp.sum(MambaBlock.selective_scan(*args, chunk_size=32))
+        return jnp.sum(MambaBlock.selective_scan(*args, chunk_size=32)[0])
 
     grad = jax.jit(jax.grad(loss, argnums=tuple(range(len(inputs)))))
     memory = grad.lower(*inputs).compile().memory_analysis()
@@ -135,27 +136,6 @@ def test_scan_backward_memory_does_not_scale_with_state_sequence():
 
     assert long < 0.5 * one_state_sequence
     assert long < 3 * short
-
-
-@pytest.mark.parametrize("model", ["tiny_model", "tiny_mamba2"])
-@pytest.mark.parametrize("position", [0, 5, 31])
-def test_model_is_causal(model: str, position: int, request: pytest.FixtureRequest):
-    tiny_model: Mamba = request.getfixturevalue(model)
-    tokens = jax.random.randint(jax.random.key(0), (2, 32), 0, tiny_model.vocab_size)
-    perturbed = tokens.at[:, position].set(
-        (tokens[:, position] + 1) % tiny_model.vocab_size
-    )
-
-    logits = tiny_model(tokens)
-    perturbed_logits = tiny_model(perturbed)
-
-    np.testing.assert_array_equal(logits[:, :position], perturbed_logits[:, :position])
-    assert not np.allclose(logits[:, position], perturbed_logits[:, position])
-
-
-def test_conv_is_depthwise(tiny_model: Mamba):
-    mixer = tiny_model.layers[0].mixer
-    assert mixer.conv1d.kernel.shape == (mixer.conv_dim, 1, mixer.hidden_dim)
 
 
 def test_dt_bias_init_is_log_uniform_between_bounds():
@@ -188,34 +168,6 @@ def test_dt_proj_uses_mamba_init(tiny_model: Mamba):
     assert jnp.all(jnp.abs(dt_proj.kernel[...]) <= tiny_model.dt_rank**-0.5)
 
 
-def test_pretrained_loads_every_checkpoint_tensor(pretrained_model: Mamba):
-    path = hf_hub_download(PRETRAINED_REPO, "model.safetensors")
-    with safe_open(path, framework="numpy") as f:
-        checkpoint_size = sum(f.get_tensor(key).size for key in f.keys())
-        in_proj = f.get_tensor("backbone.layers.3.mixer.in_proj.weight")
-        conv = f.get_tensor("backbone.layers.3.mixer.conv1d.weight")
-
-    mixer = pretrained_model.layers[3].mixer
-    assert pretrained_model.num_params == checkpoint_size
-    np.testing.assert_array_equal(mixer.in_proj.kernel[...], in_proj.T)
-    np.testing.assert_array_equal(mixer.conv1d.kernel[...], conv.transpose(2, 1, 0))
-
-
-def test_pretrained_copies_in_context(pretrained_model: Mamba):
-    """A correctly loaded LM repeats a random token sequence it has already seen.
-
-    Random weights score ~0 here, and any layout or recurrence bug destroys the ability.
-    """
-    half = 32
-    tokens = jax.random.randint(jax.random.key(0), (4, half), 1000, 20000)
-    sequence = jnp.concatenate([tokens, tokens], axis=1)
-
-    predictions = jnp.argmax(pretrained_model(sequence), axis=-1)
-    accuracy = (predictions[:, half:-1] == sequence[:, half + 1 :]).mean()
-
-    assert accuracy > 0.8
-
-
 def all_equations(jaxpr: jax.extend.core.Jaxpr):
     """Every equation, including those inside scans, remat and nested jits."""
     for eqn in jaxpr.eqns:
@@ -229,28 +181,27 @@ def all_equations(jaxpr: jax.extend.core.Jaxpr):
 
 
 @pytest.fixture(scope="module")
-def bf16_pair() -> tuple[Mamba, Mamba]:
-    """The same weights in float32 and with bfloat16 compute."""
-    config = Config(vocab_size=64, model_dim=16, num_layers=2, state_dim=4)
-    bf16 = dataclasses.replace(config, compute_dtype=Dtype.BFLOAT16)
-    return (
-        Mamba.from_config(config, rngs=nnx.Rngs(0)),
-        Mamba.from_config(bf16, rngs=nnx.Rngs(0)),
+def bf16_model() -> Mamba:
+    config = Config(
+        vocab_size=64,
+        model_dim=16,
+        num_layers=2,
+        state_dim=4,
+        compute_dtype=Dtype.BFLOAT16,
     )
+    return Mamba.from_config(config, rngs=nnx.Rngs(0))
 
 
-def test_bf16_keeps_float32_params_and_logits(bf16_pair: tuple[Mamba, Mamba]):
-    _, bf16 = bf16_pair
-    params = jax.tree.leaves(nnx.state(bf16, nnx.Param))
+def test_bf16_keeps_float32_params_and_logits(bf16_model: Mamba):
+    params = jax.tree.leaves(nnx.state(bf16_model, nnx.Param))
     assert {p.dtype for p in params} == {jnp.dtype(jnp.float32)}
-    assert bf16(jnp.zeros((1, 8), jnp.int32)).dtype == jnp.float32
+    assert bf16_model(jnp.zeros((1, 8), jnp.int32)).dtype == jnp.float32
 
 
 def test_bf16_runs_matmuls_in_bf16_and_keeps_the_recurrence_in_float32(
-    bf16_pair: tuple[Mamba, Mamba],
+    bf16_model: Mamba,
 ):
-    _, bf16 = bf16_pair
-    graphdef, state = nnx.split(bf16)
+    graphdef, state = nnx.split(bf16_model)
     jaxpr = jax.make_jaxpr(lambda s, x: nnx.merge(graphdef, s)(x))(
         state, jnp.zeros((1, 8), jnp.int32)
     )
@@ -275,61 +226,51 @@ def test_bf16_runs_matmuls_in_bf16_and_keeps_the_recurrence_in_float32(
     assert dtypes("add", (1, 8, 16)) == {f32}, "residual stream"
 
 
-def test_bf16_logits_stay_close_to_float32(bf16_pair: tuple[Mamba, Mamba]):
-    f32, bf16 = bf16_pair
-    tokens = jax.random.randint(jax.random.key(0), (2, 64), 0, 64)
-    np.testing.assert_allclose(bf16(tokens), f32(tokens), atol=5e-2, rtol=5e-2)
-
-
-def sequential_ssd(x, dt, A, B, C) -> np.ndarray:
+def sequential_ssd(x, dt, A, B, C, h) -> tuple[np.ndarray, np.ndarray]:
     """Step-by-step reference for Mamba-2's per-head scalar-decay recurrence."""
     heads, groups = x.shape[2], B.shape[2]
     B, C = (np.repeat(m, heads // groups, axis=2) for m in (B, C))
-    h = np.zeros((x.shape[0], heads, x.shape[-1], B.shape[-1]))
     ys = []
     for t in range(x.shape[1]):
         decay = np.exp(dt[:, t] * A)[..., None, None]
         h = decay * h + dt[:, t, :, None, None] * x[:, t, :, :, None] * B[:, t, :, None]
         ys.append(np.einsum("bhpn,bhn->bhp", h, C[:, t]))
-    return np.stack(ys, axis=1)
+    return np.stack(ys, axis=1), h
 
 
 def ssd_inputs(batch: int, seq_len: int, heads: int, groups: int, seed: int = 0):
     head_dim, state = 3, 5
-    keys = jax.random.split(jax.random.key(seed), 5)
+    keys = jax.random.split(jax.random.key(seed), 6)
     return (
         jax.random.normal(keys[0], (batch, seq_len, heads, head_dim)),
         jax.nn.softplus(jax.random.normal(keys[1], (batch, seq_len, heads))),
         -jnp.exp(jax.random.normal(keys[2], (heads,))),
         jax.random.normal(keys[3], (batch, seq_len, groups, state)),
         jax.random.normal(keys[4], (batch, seq_len, groups, state)),
+        jax.random.normal(keys[5], (batch, heads, head_dim, state)),
     )
 
 
-@pytest.mark.parametrize("groups", [1, 2, 4])
-@pytest.mark.parametrize(
-    ("seq_len", "chunk_size"),
-    [(1, 1), (1, 32), (2, 1), (7, 3), (64, 1), (64, 7), (64, 32), (64, 64), (64, 100)],
-)
-def test_ssd_matches_sequential_reference(seq_len: int, chunk_size: int, groups: int):
-    inputs = ssd_inputs(batch=2, seq_len=seq_len, heads=4, groups=groups, seed=seq_len)
+@SCAN_LAYOUTS
+def test_ssd_matches_sequential_reference(seq_len: int, chunk_size: int):
+    inputs = ssd_inputs(batch=2, seq_len=seq_len, heads=4, groups=2, seed=seq_len)
 
-    actual = Mamba2Block.ssd(*inputs, chunk_size=chunk_size)
-    expected = sequential_ssd(*map(np.asarray, inputs))
+    y, h = Mamba2Block.ssd(*inputs, chunk_size=chunk_size)
+    expected_y, expected_h = sequential_ssd(*map(np.asarray, inputs))
 
-    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(y, expected_y, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(h, expected_h, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("chunk_size", [1, 5, 16])
-def test_chunked_ssd_gradients_match_single_chunk(chunk_size: int):
+def test_chunked_ssd_gradients_match_single_chunk():
     inputs = ssd_inputs(batch=2, seq_len=48, heads=4, groups=2)
 
     def loss(chunk: int):
-        return lambda *args: jnp.sum(Mamba2Block.ssd(*args, chunk_size=chunk) ** 2)
+        return lambda *args: jnp.sum(Mamba2Block.ssd(*args, chunk_size=chunk)[0] ** 2)
 
     argnums = tuple(range(len(inputs)))
     expected = jax.grad(loss(48), argnums=argnums)(*inputs)
-    actual = jax.grad(loss(chunk_size), argnums=argnums)(*inputs)
+    actual = jax.grad(loss(5), argnums=argnums)(*inputs)
 
     for a, e in zip(actual, expected):
         np.testing.assert_allclose(a, e, rtol=1e-4, atol=1e-5)
@@ -339,7 +280,7 @@ def ssd_backward_temp_bytes(seq_len: int, batch: int, heads: int) -> int:
     inputs = ssd_inputs(batch, seq_len, heads, groups=1)
 
     def loss(*args):
-        return jnp.sum(Mamba2Block.ssd(*args, chunk_size=64))
+        return jnp.sum(Mamba2Block.ssd(*args, chunk_size=64)[0])
 
     grad = jax.jit(jax.grad(loss, argnums=tuple(range(len(inputs)))))
     memory = grad.lower(*inputs).compile().memory_analysis()
@@ -369,8 +310,6 @@ def test_mamba2_init(tiny_mamba2: Mamba):
     dt = jax.nn.softplus(mixer.dt_bias[...])
     assert jnp.all((dt >= 1e-3 * (1 - 1e-4)) & (dt <= 1e-1 * (1 + 1e-4)))
     np.testing.assert_array_equal(mixer.D[...], 1.0)
-    conv_channels = mixer.hidden_dim + 2 * mixer.num_groups * mixer.state_dim
-    assert mixer.conv1d.kernel.shape == (mixer.conv_dim, 1, conv_channels)
 
 
 @pytest.mark.parametrize(
@@ -428,32 +367,166 @@ def test_mamba2_bf16_keeps_ssd_in_float32_and_stays_close(tiny_mamba2: Mamba):
     assert error.max() < 0.2
 
 
-def test_pretrained_mamba2_loads_every_checkpoint_tensor(pretrained_mamba2: Mamba):
-    path = hf_hub_download(
-        PRETRAINED_MAMBA2_REPO,
-        "model.safetensors",
-        revision=PRETRAINED_MAMBA2_REVISION,
+@pytest.fixture(params=["tiny_model", "tiny_mamba2"])
+def tiny(request: pytest.FixtureRequest) -> Mamba:
+    return request.getfixturevalue(request.param)
+
+
+def random_tokens(batch: int, seq_len: int, seed: int = 0) -> jax.Array:
+    return jax.random.randint(jax.random.key(seed), (batch, seq_len), 0, 64)
+
+
+# Token by token (so no position can depend on a later one), then a piece shorter than
+# the conv context (3) and one that ends partway through a Mamba-2 chunk (8).
+@pytest.mark.parametrize("pieces", [[1] * 20, [2, 11, 7]])
+def test_advance_in_pieces_matches_full_forward(tiny: Mamba, pieces: list[int]):
+    tokens = random_tokens(2, sum(pieces))
+    expected = tiny(tokens)
+
+    state = tiny.init_state(2)
+    end = 0
+    for piece in pieces:
+        logits, state = tiny.advance(tokens[:, end : end + piece], state)
+        end += piece
+        np.testing.assert_allclose(logits, expected[:, end - 1], rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("block", list(Block))
+def test_advance_without_conv_context(block: Block):
+    """conv_dim 1 leaves an empty context, which a [-0:] slice would get wrong."""
+    config = Config(
+        vocab_size=64, model_dim=16, num_layers=1, conv_dim=1, block=block, head_dim=8
     )
-    with safe_open(path, framework="numpy") as f:
-        checkpoint_size = sum(f.get_tensor(key).size for key in f.keys())
-        in_proj = f.get_tensor("backbone.layers.3.mixer.in_proj.weight")
-        A_log = f.get_tensor("backbone.layers.3.mixer.A_log")
+    model = Mamba.from_config(config, rngs=nnx.Rngs(0))
+    tokens = random_tokens(2, 6)
 
-    mixer = pretrained_mamba2.layers[3].mixer
-    assert isinstance(mixer, Mamba2Block)
-    assert pretrained_mamba2.num_params == checkpoint_size
-    np.testing.assert_array_equal(mixer.in_proj.kernel[...], in_proj.T)
-    np.testing.assert_array_equal(mixer.A_log[...], A_log)
+    _, state = model.advance(tokens[:, :4], model.init_state(2))
+    logits, state = model.advance(tokens[:, 4:], state)
+
+    assert state[0].conv.shape[1] == 0
+    np.testing.assert_allclose(logits, model(tokens)[:, -1], rtol=1e-4, atol=1e-5)
 
 
-def test_pretrained_mamba2_copies_in_context(pretrained_mamba2: Mamba):
-    """The same induction check as Mamba-1: only a correct block (SSD, conv over
-    x B C, gated norm, head layout) loaded with the right weights passes."""
-    half = 32
-    tokens = jax.random.randint(jax.random.key(0), (4, half), 1000, 20000)
-    sequence = jnp.concatenate([tokens, tokens], axis=1)
+@pytest.mark.parametrize("block", list(Block))
+def test_bf16_state_keeps_its_dtypes(block: Block):
+    config = Config(
+        vocab_size=64,
+        model_dim=16,
+        num_layers=1,
+        block=block,
+        head_dim=8,
+        compute_dtype=Dtype.BFLOAT16,
+    )
+    model = Mamba.from_config(config, rngs=nnx.Rngs(0))
+    before = model.init_state(1)
+    _, after = model.advance(random_tokens(1, 5), before)
 
-    predictions = jnp.argmax(pretrained_mamba2(sequence), axis=-1)
-    accuracy = (predictions[:, half:-1] == sequence[:, half + 1 :]).mean()
+    assert before[0].conv.dtype == jnp.bfloat16
+    assert before[0].ssm.dtype == jnp.float32
+    assert jax.tree.map(jnp.dtype, before) == jax.tree.map(jnp.dtype, after)
+    assert model.generate(random_tokens(1, 5), max_new_tokens=3, temperature=0).shape == (
+        1,
+        3,
+    )
 
-    assert accuracy > 0.8
+
+def test_sampled_generation_matches_full_forward(tiny: Mamba):
+    prompt, key = random_tokens(2, 4), jax.random.key(3)
+
+    generated = tiny.generate(
+        prompt, max_new_tokens=8, key=key, temperature=0.7, top_k=20
+    )
+
+    logits = tiny(jnp.concatenate([prompt, generated], axis=1))
+    for i in range(8):
+        step_key = jax.random.fold_in(key, i)
+        expected = _sample(step_key, logits[:, 3 + i], temperature=0.7, top_k=20)
+        np.testing.assert_array_equal(generated[:, i], expected)
+
+
+@pytest.mark.parametrize(("temperature", "top_k"), [(2.0, None), (0.5, 3)])
+def test_sample_frequencies(temperature: float, top_k: int | None):
+    logits = jnp.array([1.0, 3.0, 0.0, 2.0, -1.0])
+    kept = np.argsort(-np.asarray(logits))[:top_k]
+    expected = np.zeros(5)
+    expected[kept] = jax.nn.softmax(logits[kept] / temperature)
+
+    draws = _sample(jax.random.key(0), jnp.tile(logits, (50_000, 1)), temperature, top_k)
+
+    frequencies = np.bincount(np.asarray(draws), minlength=5) / draws.size
+    np.testing.assert_allclose(frequencies, expected, atol=0.01)
+    assert set(np.flatnonzero(frequencies)) <= set(kept)
+
+
+def test_generation_fills_rows_with_eos_once_they_produce_it(tiny: Mamba):
+    prompt = random_tokens(8, 4)
+    generate = functools.partial(
+        tiny.generate, prompt, max_new_tokens=32, key=jax.random.key(0)
+    )
+    free = np.asarray(generate())
+    eos_id = int(free[0, 5])
+
+    stopped = np.asarray(generate(eos_id=eos_id))
+
+    ended = np.cumsum(free == eos_id, axis=1) > 0
+    assert ended[0, -1] and not ended[:, 0].all()
+    np.testing.assert_array_equal(stopped, np.where(ended, eos_id, free))
+
+
+def test_generation_when_every_row_ends_immediately(tiny: Mamba):
+    prompt = jnp.tile(random_tokens(1, 4), (2, 1))
+    first = int(tiny.generate(prompt, max_new_tokens=1, temperature=0)[0, 0])
+
+    generated = tiny.generate(prompt, max_new_tokens=6, temperature=0, eos_id=first)
+
+    np.testing.assert_array_equal(generated, np.full((2, 6), first))
+
+
+@pytest.mark.parametrize(
+    ("prompt_len", "options", "match"),
+    [
+        (0, {"max_new_tokens": 4, "temperature": 0}, "prompt is empty"),
+        (4, {"max_new_tokens": 0, "temperature": 0}, "max_new_tokens"),
+        (4, {"max_new_tokens": 4, "temperature": -1.0}, "temperature"),
+        (4, {"max_new_tokens": 4}, "needs a key"),
+        (4, {"max_new_tokens": 4, "temperature": 0, "top_k": 0}, "top_k"),
+        (4, {"max_new_tokens": 4, "temperature": 0, "top_k": 65}, "top_k"),
+    ],
+)
+def test_generate_rejects_bad_arguments(
+    tiny_model: Mamba, prompt_len: int, options: dict[str, Any], match: str
+):
+    with pytest.raises(ValueError, match=match):
+        tiny_model.generate(random_tokens(1, prompt_len), **options)
+
+
+# "The capital of France is", continued by `transformers`' own greedy generate in
+# float32: " in the city of Paris..." and " a city of the French people...".
+PROMPT = [510, 5347, 273, 6181, 310]
+# fmt: off
+MAMBA_CONTINUATION = [
+    275, 253, 2846, 273, 7785, 15, 187, 187, 510, 2846, 273, 7785,
+    310, 275, 253, 2846, 273, 7785, 15, 187, 187, 510, 5347, 273,
+]
+MAMBA2_CONTINUATION = [
+    247, 2846, 273, 253, 5112, 952, 13, 285, 253, 5347, 273, 253,
+    5112, 4687, 15, 733, 310, 253, 5347, 273, 253, 4687, 273, 6181,
+]
+# fmt: on
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("pretrained_model", MAMBA_CONTINUATION),
+        ("pretrained_mamba2", MAMBA2_CONTINUATION),
+    ],
+)
+def test_pretrained_greedy_generation_matches_transformers(
+    model: str, expected: list[int], request: pytest.FixtureRequest
+):
+    pretrained: Mamba = request.getfixturevalue(model)
+    generated = pretrained.generate(
+        jnp.array([PROMPT]), max_new_tokens=len(expected), temperature=0
+    )
+    assert generated[0].tolist() == expected

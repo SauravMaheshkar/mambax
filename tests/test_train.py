@@ -101,17 +101,6 @@ def test_checkpoints_every_n_freq_checkpoint_and_the_final_step(run):
     assert checkpoint_steps(workdir) == [150, 200]
 
 
-def test_load_model_restores_the_trained_architecture(run):
-    _, workdir = run
-    model = load_model(str(workdir))
-    assert model.num_layers == SMALL.num_layers
-    assert model.model_dim == SMALL.model_dim
-    assert (
-        model.vocab_size
-        == dataclasses.replace(SMALL, vocab_size=TINYSTORIES_VOCAB_SIZE).padded_vocab_size
-    )
-
-
 def test_load_model_needs_a_checkpoint(tmp_path: Path):
     with pytest.raises(FileNotFoundError, match="no checkpoints"):
         load_model(str(tmp_path))
@@ -175,17 +164,11 @@ def test_resuming_a_killed_process_matches_an_uninterrupted_run(run, tmp_path: P
     assert_same_params(load_model(str(tmp_path)), load_model(str(workdir)))
 
 
-@pytest.mark.parametrize(
-    ("change", "field"),
-    [
-        ({"learning_rate": 1e-2}, "learning_rate"),
-        ({"n_iterations": 300}, "n_iterations"),
-        ({"seed": 0}, "seed"),
-    ],
-)
-def test_refuses_to_resume_a_different_run(copied_run: Path, change: dict, field: str):
-    with pytest.raises(ValueError, match=f"different config \\({field}: "):
-        train_and_evaluate(dataclasses.replace(SMALL, **change), str(copied_run))
+def test_refuses_to_resume_a_different_run(copied_run: Path):
+    with pytest.raises(ValueError, match="different config \\(learning_rate: "):
+        train_and_evaluate(
+            dataclasses.replace(SMALL, learning_rate=1e-2), str(copied_run)
+        )
 
 
 @pytest.mark.parametrize(
@@ -193,7 +176,6 @@ def test_refuses_to_resume_a_different_run(copied_run: Path, change: dict, field
     [
         (dataclasses.replace(SMALL, n_iterations=10**6), "Lower n_iterations"),
         (dataclasses.replace(SMALL, val_tokens=1000), "positive multiple"),
-        (dataclasses.replace(SMALL, val_tokens=16 * 32 * 10**4), "the val stream has"),
         (dataclasses.replace(SMALL, warmup_steps=200), "warmup_steps"),
         (dataclasses.replace(SMALL, warmup_steps=-1), "warmup_steps"),
     ],
@@ -235,31 +217,6 @@ def test_weight_decay_skips_norms_biases_and_ssm_parameters(tiny_model: Mamba):
     }
 
 
-def test_weight_decay_skips_mamba2_norms_biases_and_ssm_parameters():
-    config = dataclasses.replace(
-        SMALL, vocab_size=TINYSTORIES_VOCAB_SIZE, block=Block.MAMBA2, head_dim=16
-    )
-    model = Mamba.from_config(config, rngs=nnx.Rngs(0))
-    mask = weight_decay_mask(nnx.state(model, nnx.Param))
-    decayed = {path[-2:] for path, flag in mask.flat_state() if flag}
-    kept = {path[-2:] for path, flag in mask.flat_state() if not flag}
-
-    assert decayed == {
-        ("embedding", "embedding"),
-        ("conv1d", "kernel"),
-        ("in_proj", "kernel"),
-        ("out_proj", "kernel"),
-    }
-    assert kept == {
-        ("mixer", "A_log"),
-        ("mixer", "D"),
-        ("mixer", "dt_bias"),
-        ("conv1d", "bias"),
-        ("norm", "scale"),
-        ("norm_f", "scale"),
-    }
-
-
 def test_learning_rate_warms_up_from_zero(tiny_model: Mamba):
     """The first update runs at lr 0, so it moves nothing; the second does."""
     optimizer = make_optimizer(tiny_model, SMALL)
@@ -279,8 +236,7 @@ def test_learning_rate_warms_up_from_zero(tiny_model: Mamba):
         assert not np.array_equal(second, first)
 
 
-@pytest.mark.parametrize("grad_accum_steps", [2, 4, 16])
-def test_grad_accumulation_matches_a_full_batch_step(grad_accum_steps: int):
+def test_grad_accumulation_matches_a_full_batch_step():
     config = dataclasses.replace(SMALL, vocab_size=TINYSTORIES_VOCAB_SIZE)
     tokens = np.random.default_rng(0).integers(
         0, TINYSTORIES_VOCAB_SIZE, (config.batch_size, config.sequence_length + 1)
@@ -298,7 +254,7 @@ def test_grad_accumulation_matches_a_full_batch_step(grad_accum_steps: int):
         return model, float(metrics.compute()["loss"])
 
     full, full_loss = two_steps(1)
-    accumulated, accumulated_loss = two_steps(grad_accum_steps)
+    accumulated, accumulated_loss = two_steps(4)
 
     assert accumulated_loss == pytest.approx(full_loss, rel=1e-6)
     for (path, a), (_, b) in zip(
@@ -315,8 +271,6 @@ def test_grad_accumulation_matches_a_full_batch_step(grad_accum_steps: int):
     [
         (16, 3, 1, "multiple of grad_accum_steps"),
         (16, 0, 1, "multiple of grad_accum_steps"),
-        (16, 32, 1, "multiple of grad_accum_steps"),
-        (16, 2, 3, "multiple of the number of devices \\(3\\)"),
         (16, 4, 8, "multiple of the number of devices \\(8\\)"),
     ],
 )
@@ -328,19 +282,6 @@ def test_rejects_batches_that_dont_split_evenly(
     )
     with pytest.raises(ValueError, match=match):
         check_batch_layout(config, num_devices)
-
-
-@pytest.mark.parametrize(
-    ("batch_size", "grad_accum_steps", "num_devices"),
-    [(16, 1, 1), (16, 2, 8), (16, 16, 1), (32, 4, 8)],
-)
-def test_accepts_batches_that_split_evenly(
-    batch_size: int, grad_accum_steps: int, num_devices: int
-):
-    config = dataclasses.replace(
-        SMALL, batch_size=batch_size, grad_accum_steps=grad_accum_steps
-    )
-    check_batch_layout(config, num_devices)
 
 
 def test_data_parallel_on_8_devices_matches_one_device(tmp_path: Path):

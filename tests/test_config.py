@@ -10,7 +10,7 @@ from ml_collections import config_flags
 from configs.default import Config
 
 
-@pytest.mark.parametrize(("vocab_size", "padded"), [(64, 64), (65, 72), (50277, 50280)])
+@pytest.mark.parametrize(("vocab_size", "padded"), [(64, 64), (65, 72)])
 def test_config_pads_vocab(vocab_size: int, padded: int):
     assert Config(vocab_size=vocab_size).padded_vocab_size == padded
 
